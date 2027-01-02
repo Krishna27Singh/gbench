@@ -57,6 +57,10 @@ class TraceArtifact:
         )
 
 
+# Per lookup, retain a matching artifact or just the identity of a rejection.
+LocalTraces = dict[tuple[int, int], TraceArtifact | None]
+
+
 class TraceReadBudget:
     def __init__(self) -> None:
         self.remaining = MAX_TRACE_READ_BYTES
@@ -131,6 +135,7 @@ def read_local(
     relative: str,
     limit: int,
     budget: TraceReadBudget,
+    seen: LocalTraces | None = None,
 ) -> TraceArtifact | None:
     """Open a validated path without following links at any level."""
     parts = relative.split("/")
@@ -166,8 +171,14 @@ def read_local(
             info = os.fstat(file.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return None
+            inode = (
+                (info.st_dev, info.st_ino)
+                if info.st_ino and info.st_nlink > 1
+                else None
+            )
+            if seen is not None and inode is not None and inode in seen:
+                return seen[inode]
             data = budget.read(parts[-1], info.st_size, limit, file.read)
-            inode = (info.st_dev, info.st_ino) if info.st_ino else None
             return TraceArtifact(data, inode)
     except OSError:
         return None

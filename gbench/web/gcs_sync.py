@@ -138,6 +138,8 @@ def _trace_filename_matches(filename: str, suite: str, model: str) -> bool:
     # Current format names have no underscores.
     names = (stem, stem.rpartition("_")[0])
     short = model.strip().rstrip("/").lower().rsplit("/", 1)[-1]
+    if not short:
+        return False
     qualifier = _qualifier(model.strip()).lower()
     if short in names:
         return True
@@ -160,6 +162,8 @@ def _matches_eval_payload(
     if model:
         target = model.strip().lower()
         target_short = target.split("/")[-1]
+        if not target_short:
+            return False
         candidates = [
             str(data.get(k) or "").strip().lower()
             for k in ("model_name", "model", "model_short", "served_model_id")
@@ -184,8 +188,9 @@ def _trace_payload(
     flat: List[str],
     read: Callable[[str, int], Optional[trace_sources.TraceArtifact]],
     max_bytes: int,
+    seen: Optional[trace_sources.LocalTraces] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Defer size errors until all candidates in this store are tried."""
+    """Take the first flat match, but check all pooled candidates for ties."""
     manifest_error = None
     try:
         manifest = read("pool.json", trace_sources.MAX_MANIFEST_BYTES)
@@ -212,8 +217,6 @@ def _trace_payload(
     selected_child = False
     oversized_files = []
     for path in candidates:
-        if selected is not None and not paths and not likely_match(path):
-            break
         name = path.rsplit("/", 1)[-1]
         try:
             artifact = read(path, max_bytes)
@@ -222,15 +225,25 @@ def _trace_payload(
             continue
         if artifact is None:
             continue
-        data = trace_sources.json_object(artifact.data)
+        # Reuse the selected payload, but still check each path's role.
+        data = (
+            selected
+            if artifact is selected_artifact
+            else trace_sources.json_object(artifact.data)
+        )
         if data is None or not _matches_eval_payload(data, name, suite, model):
+            if seen is not None and artifact.inode is not None:
+                seen.setdefault(artifact.inode, None)
             continue
+        if not paths:
+            return data
+        if seen is not None and artifact.inode is not None:
+            # Even a legacy result without eval_name may match at the root.
+            seen[artifact.inode] = artifact
         child = "/" in path
         if child and not data.get("eval_name"):
             continue
         if selected_artifact is not None:
-            if not paths:
-                continue  # Preserve first readable match in flat runs.
             if child == selected_child or not artifact.same_content(
                 selected_artifact
             ):
@@ -253,7 +266,7 @@ def _trace_payload(
             continue
         if selected is None:
             raise trace_sources.TraceTooLargeError(error)
-        if identity:
+        if paths and identity:
             raise trace_sources.AmbiguousTracesError(
                 "a possible matching trace file exceeds its size limit"
             )
@@ -1304,6 +1317,7 @@ class GcsSyncManager:
         """
         clean_id = validate_run_id(run_id)
         clean_suite = validate_run_id(suite).lower()
+        model = (model or "").strip() or None
         entry = self._find_run_entry(clean_id, root_only=True)
         if entry is None:
             raise FileNotFoundError(f"run {clean_id!r} not found")
@@ -1315,6 +1329,7 @@ class GcsSyncManager:
         if local_path:
             root = Path(local_path)
             matches = root.glob(f"eval_{clean_suite}_*.json")
+            seen: trace_sources.LocalTraces = {}
 
             def read_local(
                 path: str, limit: int
@@ -1326,7 +1341,9 @@ class GcsSyncManager:
                     and _is_sibling_run_dir(root / first)
                 ):
                     return None
-                return trace_sources.read_local(root, path, limit, budget)
+                return trace_sources.read_local(
+                    root, path, limit, budget, seen
+                )
 
             try:
                 payload = _trace_payload(
@@ -1335,6 +1352,7 @@ class GcsSyncManager:
                     sorted(p.name for p in matches),
                     read_local,
                     max_bytes,
+                    seen,
                 )
             except trace_sources.TraceTooLargeError as exc:
                 oversized = exc

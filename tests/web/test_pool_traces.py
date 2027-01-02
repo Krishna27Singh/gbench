@@ -23,13 +23,14 @@ from test_api import _build_test_client
 from test_gcs_sync import _FakeBlob, _FakeClient
 
 from gbench.web import trace_sources
-from gbench.web.gcs_sync import GcsSyncManager
+from gbench.web.gcs_sync import GcsSyncManager, _trace_filename_matches
 
 RUN = "pool-04-12-150000"
 PREFIX = f"team-runs/{RUN}/"
 NAME = "eval_mmlu_gemma_hf.json"
 CHILD = f"mmlu/04-12-150001/{NAME}"
 SECRET = "trace-test-credential"
+HEADERS = {"Authorization": "Bearer bootstrap-secret-token-1234567890"}
 
 
 def _result(model="orgA/gemma", fmt="hf", suite="mmlu", tag="answer"):
@@ -311,6 +312,55 @@ def test_flat_qualified_model_cannot_match_another_org(tmp_path, source):
     assert mgr.get_run_traces(RUN, "mmlu", model="gemma")["total"] == 2
 
 
+@pytest.mark.parametrize("source", ["local", "gcs"])
+def test_flat_shards_stop_after_first_match(tmp_path, monkeypatch, source):
+    files = {
+        f"eval_mmlu_gemma_hf.shard-{i}of3.json": _result(tag=str(i))
+        for i in range(1, 4)
+    }
+    mgr = _manager(tmp_path, source, files)
+    size = len(next(iter(files.values())))
+    monkeypatch.setattr(trace_sources, "MAX_TRACE_READ_BYTES", 2 * size + 1)
+    reads = []
+    original = trace_sources.TraceReadBudget.read
+
+    def read(budget, name, *args):
+        reads.append(name)
+        return original(budget, name, *args)
+
+    monkeypatch.setattr(trace_sources.TraceReadBudget, "read", read)
+    page = mgr.get_run_traces(RUN, "mmlu", model="orgA/gemma")
+    assert page["traces"][0]["answer"] == "1"
+    assert reads == ["eval_mmlu_gemma_hf.shard-1of3.json"]
+
+
+@pytest.mark.parametrize("source", ["local", "gcs"])
+@pytest.mark.parametrize("model", [None, "orgA/gemma"])
+@pytest.mark.parametrize("fmt", ["gguf", "remote-endpoint"])
+def test_flat_oversized_sibling_in_either_order(tmp_path, source, model, fmt):
+    oversized = NAME.replace("_hf", "_" + fmt)
+    files = {oversized: _result(fmt=fmt, tag="x" * 1024)}
+    mgr = _manager(tmp_path, source, files)
+    with pytest.raises(trace_sources.TraceTooLargeError):
+        mgr.get_run_traces(RUN, "mmlu", model=model, max_bytes=512)
+    mgr = _manager(tmp_path, source, {**files, NAME: _result()})
+    page = mgr.get_run_traces(RUN, "mmlu", model=model, max_bytes=512)
+    assert page["total"] == 2
+
+
+@pytest.mark.parametrize("source", ["local", "gcs"])
+@pytest.mark.parametrize("fields", [{}, {"model_name": "/"}])
+def test_legacy_filename_and_empty_model(tmp_path, source, fields):
+    name = "eval_mmlu_gemma4.json"
+    raw = json.dumps({**fields, "sample_traces": [{}]}).encode()
+    mgr = _manager(tmp_path, source, {name: raw})
+    for model in (" ", "/"):
+        assert not _trace_filename_matches(name, "mmlu", model)
+    assert mgr.get_run_traces(RUN, "mmlu", model=" ")["total"] == 1
+    with pytest.raises(FileNotFoundError):
+        mgr.get_run_traces(RUN, "mmlu", model="/")
+
+
 def test_qualified_served_model_id_also_matches(tmp_path):
     data = json.loads(_result("orgB/gemma"))
     data["served_model_id"] = "alias/gemma"
@@ -401,12 +451,48 @@ def test_root_and_child_must_agree(tmp_path, source, is_copy):
             mgr.get_run_traces(RUN, "mmlu")
 
 
-def test_hardlinked_pool_root(tmp_path):
-    mgr = _manager(
-        tmp_path, "local", {"pool.json": _manifest(CHILD), CHILD: _result()}
+def test_hardlinked_pool_root_is_charged_once(tmp_path, monkeypatch):
+    _, client, results = _build_test_client(tmp_path)
+    root = results / RUN
+    manifest, result = _manifest(CHILD), _result()
+    _write(root, {"pool.json": manifest, CHILD: result})
+    (root / NAME).hardlink_to(root / CHILD)
+    budget = trace_sources.TraceReadBudget()
+    budget.remaining = len(manifest) + len(result) + 1
+    monkeypatch.setattr(trace_sources, "TraceReadBudget", lambda: budget)
+    with client:
+        page = client.get(f"/api/runs/{RUN}/traces/mmlu", headers=HEADERS)
+    assert page.status_code == 200 and page.json()["total"] == 2
+    assert budget.remaining == 1
+
+
+def test_hardlinked_children_are_still_ambiguous(tmp_path, monkeypatch):
+    other = f"mmlu/other/{NAME}"
+    manifest, result = _manifest(CHILD, other), _result()
+    mgr = _manager(tmp_path, "local", {"pool.json": manifest, CHILD: result})
+    twin = tmp_path / RUN / other
+    twin.parent.mkdir()
+    twin.hardlink_to(tmp_path / RUN / CHILD)
+    monkeypatch.setattr(
+        trace_sources, "MAX_TRACE_READ_BYTES", len(manifest) + len(result) + 1
     )
+    with pytest.raises(trace_sources.AmbiguousTracesError):
+        mgr.get_run_traces(RUN, "mmlu")
+
+
+def test_rejected_hardlink_is_charged_once(tmp_path, monkeypatch):
+    manifest, wrong = _manifest(CHILD), _result("orgB/gemma")
+    match = _result()
+    files = {
+        "pool.json": manifest,
+        CHILD: wrong,
+        NAME.replace("_hf", "_remote-endpoint"): match,
+    }
+    mgr = _manager(tmp_path, "local", files)
     (tmp_path / RUN / NAME).hardlink_to(tmp_path / RUN / CHILD)
-    assert mgr.get_run_traces(RUN, "mmlu")["total"] == 2
+    limit = len(manifest) + len(wrong) + len(match) + 1
+    monkeypatch.setattr(trace_sources, "MAX_TRACE_READ_BYTES", limit)
+    assert mgr.get_run_traces(RUN, "mmlu", model="orgA/gemma")["total"] == 2
 
 
 @pytest.mark.parametrize("source", ["local", "gcs"])
@@ -475,6 +561,31 @@ def test_excessive_references_are_not_silently_truncated():
         trace_sources.pool_paths(_manifest(*paths), "mmlu")
 
 
+def test_oversized_sibling_http_status(tmp_path, monkeypatch):
+    original = GcsSyncManager.get_run_traces
+
+    def small_limit(self, *args, **kwargs):
+        return original(self, *args, max_bytes=512, **kwargs)
+
+    monkeypatch.setattr(GcsSyncManager, "get_run_traces", small_limit)
+    _, client, results = _build_test_client(tmp_path)
+    root = results / RUN
+    big = NAME.replace("_hf", "_remote-endpoint")
+    _write(root, {big: _result(tag="x" * 1024), "metadata.json": b"{}"})
+    url = f"/api/runs/{RUN}/traces/mmlu"
+    with client:
+        assert client.get(url, headers=HEADERS).status_code == 413
+        _write(root, {NAME: _result()})
+        for params in ({}, {"model": "orgA/gemma"}):
+            page = client.get(url, headers=HEADERS, params=params)
+            assert page.status_code == 200
+        (root / NAME).unlink()
+        _write(root, {"pool.json": _manifest(CHILD), CHILD: _result()})
+        for params in ({}, {"model": "orgA/gemma"}):
+            page = client.get(url, headers=HEADERS, params=params)
+            assert page.status_code == 409
+
+
 def test_authenticated_pool_api_and_ambiguous_formats(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_TOKEN", SECRET)
     _, client, results = _build_test_client(tmp_path)
@@ -488,7 +599,7 @@ def test_authenticated_pool_api_and_ambiguous_formats(tmp_path, monkeypatch):
         },
     )
     url = f"/api/runs/{RUN}/traces/mmlu"
-    headers = {"Authorization": "Bearer bootstrap-secret-token-1234567890"}
+    headers = HEADERS
     params = {"offset": 1, "limit": 1, "model": "orgA/gemma"}
     with client:
         assert client.get(url).status_code == 401
